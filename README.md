@@ -4,6 +4,7 @@ An AI/ML internship technical assignment project for automated Personal Protecti
 
 - **Author:** Pratik Rahane
 - **Degree:** B.Tech in Artificial Intelligence and Machine Learning
+- **Live Demo (Streamlit Community Cloud):** [https://appapppy-nxqngtxcz7dc8srcne6ion.streamlit.app/](https://appapppy-nxqngtxcz7dc8srcne6ion.streamlit.app/) *(deployed from the `deployment` branch)*
 ---
 
 ## 1. Introduction
@@ -310,9 +311,10 @@ With the FastAPI backend running on port `8001`, open a second terminal in the p
 ```
 
 Open the dashboard at:
-- **Streamlit UI**: `http://localhost:8501`
+- **Local Streamlit UI**: `http://localhost:8501`
+- **Live Cloud Deployment**: [https://appapppy-nxqngtxcz7dc8srcne6ion.streamlit.app/](https://appapppy-nxqngtxcz7dc8srcne6ion.streamlit.app/) *(deployed on Streamlit Community Cloud from the `deployment` branch)*
 
-By default, `frontend/streamlit_app.py` connects to `http://127.0.0.1:8001/detect` (configurable via the `SAFETY_API_URL` environment variable or the **Detection Endpoint URL** field in the sidebar).
+By default, local `frontend/streamlit_app.py` connects to `http://127.0.0.1:8001/detect` (configurable via the `SAFETY_API_URL` environment variable or the **Detection Endpoint URL** field in the sidebar). For Streamlit Community Cloud (`deployment` branch), `frontend/streamlit_app.py` runs CPU-only YOLO11s inference directly via `@st.cache_resource` without requiring a separate FastAPI server.
 
 ---
 
