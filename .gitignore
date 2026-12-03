@@ -1,0 +1,27 @@
+# Python environment
+myenv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Secrets and environment variables
+.env
+.env.*
+!.env.example
+
+# Dataset
+dataset/
+
+# Training outputs and temporary files
+runs/
+*.log
+.DS_Store
+
+# IDE settings
+.vscode/
+.idea/
+
+# Cache
+.pytest_cache/
+.streamlit/secrets.toml
