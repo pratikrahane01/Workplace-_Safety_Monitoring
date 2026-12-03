@@ -3,13 +3,7 @@
 An AI/ML internship technical assignment project for automated Personal Protective Equipment (PPE) detection and worker-level safety compliance assessment on construction sites. The system combines a fine-tuned **YOLO11s** object detector, a **FastAPI** inference and compliance backend, and a **Streamlit** inspection dashboard.
 
 - **Author:** Pratik Rahane
-- **College:** Zeal College of Engineering & Research (ZCOER), Narhe, Pune, Maharashtra, India
-- **Organization:** Zeal Education Society
-- **Department:** Artificial Intelligence and Machine Learning (AI/ML)
 - **Degree:** B.Tech in Artificial Intelligence and Machine Learning
-- **Academic Duration:** 2025–2029
-- **Graduation Year:** 2029
-
 ---
 
 ## 1. Introduction
