@@ -1,30 +1,47 @@
 """
-Minimalist Industrial Safety Monitoring Frontend (Streamlit).
+Minimalist Industrial Safety Monitoring Frontend (Streamlit Cloud Edition).
 
-Connects to the FastAPI Workplace Safety Monitoring backend (`POST /detect`)
-to analyze construction-site images for PPE compliance without loading YOLO
-on the client side.
+Runs YOLO11s PPE detection on CPU directly inside Streamlit using a cached
+model resource (`st.cache_resource`) and reuses `compliance_service.assess_compliance`
+from the backend services layer.
 """
 
-import base64
 import html
 import io
-import os
+import sys
 from collections import Counter
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, urlunparse
 
-import requests
+import cv2
+import numpy as np
 import streamlit as st
 from PIL import Image, UnidentifiedImageError
+from ultralytics import YOLO
+
+# Ensure repository root is importable regardless of working directory
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from backend.app.services.compliance_service import assess_compliance  # noqa: E402
 
 # ==========================================
 # 1. CONFIGURATION & THEME PALETTE
 # ==========================================
 
-DEFAULT_DETECT_URL = os.getenv("SAFETY_API_URL", "http://127.0.0.1:8001/detect")
-REQUEST_TIMEOUT_SECONDS = 30
-HEALTH_TIMEOUT_SECONDS = 2.5
+MODEL_PATH = PROJECT_ROOT / "models" / "best.pt"
+DEFAULT_IMG_SIZE = 640
+DEFAULT_CONFIDENCE = 0.20
+INFERENCE_DEVICE = "cpu"
+
+CLASS_NAMES = {
+    0: "Person",
+    1: "helmet",
+    2: "no_helmet",
+    3: "no_vest",
+    4: "vest",
+}
 
 PALETTE = {
     "bg": "#F5F6F4",
@@ -295,110 +312,142 @@ def inject_custom_css() -> None:
 
 
 # ==========================================
-# 3. API CLIENT & IMAGE HELPERS
+# 3. CACHED MODEL & INFERENCE HELPERS
 # ==========================================
 
 
-def build_health_url(detect_url: str) -> str:
-    """Derive the FastAPI /health URL from a configured /detect URL."""
-    parsed = urlparse(detect_url.strip())
-    if not parsed.scheme or not parsed.netloc:
-        return ""
-    return urlunparse((parsed.scheme, parsed.netloc, "/health", "", "", ""))
-
-
-def check_backend_health(detect_url: str) -> tuple[bool, str]:
-    """Query the backend /health endpoint and return (is_online, status_detail)."""
-    health_url = build_health_url(detect_url)
-    if not health_url:
-        return False, "Invalid API URL"
+@st.cache_resource(show_spinner="Loading YOLO11s safety model...")
+def load_yolo_model(model_path: str) -> YOLO:
+    """Load and cache the trained YOLO model once across Streamlit reruns."""
+    resolved_path = Path(model_path)
+    if not resolved_path.exists():
+        raise FileNotFoundError(
+            f"Trained model weights not found at '{resolved_path}'. "
+            "Verify models/best.pt is present in the deployment repository."
+        )
 
     try:
-        response = requests.get(health_url, timeout=HEALTH_TIMEOUT_SECONDS)
-        if response.status_code == 200:
-            return True, "Backend Connected"
-        return False, f"HTTP {response.status_code}"
-    except requests.exceptions.RequestException:
-        return False, "Backend Unreachable"
+        return YOLO(str(resolved_path))
+    except Exception as exc:
+        raise RuntimeError(f"Failed to load YOLO model from '{resolved_path}': {exc}") from exc
 
 
-def send_image_for_detection(
-    detect_url: str,
-    file_name: str,
-    file_bytes: bytes,
-    content_type: str,
+def decode_uploaded_bytes(image_bytes: bytes) -> np.ndarray:
+    """Validate uploaded bytes and decode them into an OpenCV BGR NumPy array."""
+    if not image_bytes:
+        raise ValueError("Uploaded file is empty.")
+
+    try:
+        np_buffer = np.frombuffer(image_bytes, dtype=np.uint8)
+        image_bgr = cv2.imdecode(np_buffer, cv2.IMREAD_COLOR)
+    except Exception as exc:
+        raise ValueError("Invalid or unsupported image content.") from exc
+
+    if image_bgr is None or image_bgr.size == 0 or image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
+        raise ValueError("Invalid or unsupported image content. Please upload a valid color image.")
+
+    return image_bgr
+
+
+def encode_bgr_to_jpeg_bytes(image_bgr: np.ndarray) -> bytes:
+    """Encode an OpenCV BGR image into downloadable JPEG bytes."""
+    success, encoded_buffer = cv2.imencode(".jpg", image_bgr)
+    if not success:
+        raise RuntimeError("Failed to encode annotated image to JPEG.")
+    return encoded_buffer.tobytes()
+
+
+def run_safety_analysis(
+    image_bgr: np.ndarray,
+    model_path: Path = MODEL_PATH,
+    conf_threshold: float = DEFAULT_CONFIDENCE,
 ) -> dict[str, Any]:
     """
-    Send an uploaded image to the FastAPI /detect endpoint via multipart/form-data.
+    Run CPU YOLO11s inference and PPE compliance assessment on an OpenCV BGR image.
 
-    Raises:
-        ValueError: For invalid URL, client-side validation errors, or malformed JSON.
-        ConnectionError: When the backend cannot be reached or times out.
-        RuntimeError: When the backend returns a non-200 error response.
+    Returns a structured dictionary compatible with the dashboard views:
+        - success
+        - total_detections
+        - detections
+        - annotated_image_rgb
+        - annotated_jpeg_bytes
+        - compliance
     """
-    if not detect_url.strip():
-        raise ValueError("API URL cannot be empty.")
+    if image_bgr is None or not isinstance(image_bgr, np.ndarray) or image_bgr.size == 0:
+        raise ValueError("Invalid input: expected a non-empty OpenCV BGR image.")
+    if image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
+        raise ValueError(f"Invalid input: expected 3-channel BGR image, got shape {image_bgr.shape}.")
 
-    files = {
-        "file": (
-            file_name,
-            file_bytes,
-            content_type or "application/octet-stream",
+    model = load_yolo_model(str(model_path))
+
+    try:
+        results = model.predict(
+            source=image_bgr,
+            imgsz=DEFAULT_IMG_SIZE,
+            conf=conf_threshold,
+            device=INFERENCE_DEVICE,
+            verbose=False,
         )
+    except Exception as exc:
+        raise RuntimeError(f"YOLO CPU inference failed: {exc}") from exc
+
+    detections: list[dict[str, Any]] = []
+    if results:
+        result = results[0]
+        if result.boxes is not None and len(result.boxes) > 0:
+            model_names = result.names or model.names or CLASS_NAMES
+            for box in result.boxes:
+                class_id = int(box.cls[0].item())
+                class_name = str(
+                    model_names.get(class_id, CLASS_NAMES.get(class_id, f"class_{class_id}"))
+                )
+                confidence = round(float(box.conf[0].item()), 4)
+                x1, y1, x2, y2 = (round(float(coord), 2) for coord in box.xyxy[0].tolist())
+
+                detections.append(
+                    {
+                        "class_id": class_id,
+                        "class_name": class_name,
+                        "confidence": confidence,
+                        "bbox": {
+                            "x1": x1,
+                            "y1": y1,
+                            "x2": x2,
+                            "y2": y2,
+                        },
+                    }
+                )
+        annotated_bgr = result.plot()
+    else:
+        annotated_bgr = image_bgr.copy()
+
+    try:
+        compliance = assess_compliance(detections)
+    except Exception as exc:
+        raise RuntimeError(f"PPE compliance assessment failed: {exc}") from exc
+
+    annotated_jpeg_bytes = encode_bgr_to_jpeg_bytes(annotated_bgr)
+    annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+
+    return {
+        "success": True,
+        "total_detections": len(detections),
+        "detections": detections,
+        "annotated_image_rgb": annotated_rgb,
+        "annotated_jpeg_bytes": annotated_jpeg_bytes,
+        "compliance": compliance,
     }
 
+
+def check_model_readiness(model_path: Path = MODEL_PATH) -> tuple[bool, str]:
+    """Verify that the cached YOLO model can be loaded cleanly."""
     try:
-        response = requests.post(
-            detect_url.strip(),
-            files=files,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-    except requests.exceptions.Timeout as exc:
-        raise ConnectionError("Request timed out while waiting for the detection backend.") from exc
-    except requests.exceptions.ConnectionError as exc:
-        raise ConnectionError(f"Could not connect to backend at {detect_url}.") from exc
-    except requests.exceptions.RequestException as exc:
-        raise ConnectionError(f"Network error while contacting backend: {exc}") from exc
-
-    if response.status_code != 200:
-        detail = "Unexpected backend error."
-        try:
-            err_payload = response.json()
-            if isinstance(err_payload, dict) and "detail" in err_payload:
-                detail = str(err_payload["detail"])
-        except ValueError:
-            if response.text:
-                detail = response.text[:200]
-
-        if response.status_code == 400:
-            raise ValueError(detail)
-        raise RuntimeError(f"Backend error (HTTP {response.status_code}): {detail}")
-
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise ValueError("Backend returned an invalid JSON response.") from exc
-
-    required_keys = ("success", "total_detections", "detections", "annotated_image", "compliance")
-    missing = [key for key in required_keys if key not in payload]
-    if missing:
-        raise ValueError(f"Backend response missing expected fields: {', '.join(missing)}.")
-
-    return payload
-
-
-def decode_base64_image(encoded_str: str) -> tuple[Image.Image, bytes]:
-    """Decode a Base64 JPEG string into a PIL Image and raw image bytes."""
-    if not encoded_str:
-        raise ValueError("Annotated image payload is empty.")
-
-    try:
-        raw_bytes = base64.b64decode(encoded_str, validate=True)
-        image = Image.open(io.BytesIO(raw_bytes))
-        image.load()
-        return image, raw_bytes
-    except (ValueError, UnidentifiedImageError, OSError) as exc:
-        raise ValueError(f"Failed to decode annotated image: {exc}") from exc
+        load_yolo_model(str(model_path))
+        return True, "Model Ready (CPU)"
+    except FileNotFoundError:
+        return False, "Model File Missing"
+    except Exception:
+        return False, "Model Load Error"
 
 
 # ==========================================
@@ -421,8 +470,8 @@ def status_badge_html(status_value: str) -> str:
     return f'<span class="badge {css_class}">{html.escape(normalized)}</span>'
 
 
-def render_sidebar() -> tuple[str, str]:
-    """Render sidebar branding, navigation, and backend URL configuration."""
+def render_sidebar() -> str:
+    """Render sidebar branding, navigation, and runtime configuration summary."""
     with st.sidebar:
         st.markdown(
             f"""
@@ -446,27 +495,29 @@ def render_sidebar() -> tuple[str, str]:
 
         st.markdown("---")
         st.markdown(
-            f'<div class="section-label">Backend Configuration</div>',
+            '<div class="section-label">Runtime Configuration</div>',
             unsafe_allow_html=True,
         )
-        api_url = st.text_input(
-            "Detection Endpoint URL",
-            value=st.session_state.get("api_url", DEFAULT_DETECT_URL),
-            help="FastAPI POST /detect endpoint URL.",
+        st.markdown(
+            f"""
+            <div style="font-size: 0.82rem; line-height: 1.6; color: {PALETTE["muted_text"]};">
+                <div><strong>Mode:</strong> Direct In-App Inference</div>
+                <div><strong>Device:</strong> CPU</div>
+                <div><strong>Weights:</strong> <code>models/best.pt</code></div>
+                <div><strong>Image Size:</strong> {DEFAULT_IMG_SIZE}px</div>
+                <div><strong>Confidence:</strong> {DEFAULT_CONFIDENCE:.2f}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
-        st.session_state["api_url"] = api_url
 
-        if st.button("Refresh Connection", use_container_width=True):
-            st.rerun()
-
-    return page, api_url
+    return page
 
 
-def render_header(is_online: bool, status_detail: str) -> None:
-    """Render dashboard title bar with backend connection status."""
-    dot_color = PALETTE["primary"] if is_online else PALETTE["violation"]
-    text_color = PALETTE["primary"] if is_online else PALETTE["violation"]
-    label = "Backend Online" if is_online else f"Backend Offline ({status_detail})"
+def render_header(is_ready: bool, status_detail: str) -> None:
+    """Render dashboard title bar with model readiness status."""
+    dot_color = PALETTE["primary"] if is_ready else PALETTE["violation"]
+    text_color = PALETTE["primary"] if is_ready else PALETTE["violation"]
 
     st.markdown(
         f"""
@@ -479,7 +530,7 @@ def render_header(is_online: bool, status_detail: str) -> None:
             </div>
             <div class="status-pill" style="color: {text_color};">
                 <span class="status-dot" style="background-color: {dot_color};"></span>
-                <span>{html.escape(label)}</span>
+                <span>{html.escape(status_detail)}</span>
             </div>
         </div>
         """,
@@ -631,18 +682,18 @@ def render_detection_results(payload: dict[str, Any]) -> None:
     img_col, stats_col = st.columns([3, 2], gap="medium")
 
     with img_col:
-        try:
-            annotated_img, raw_jpeg = decode_base64_image(payload.get("annotated_image", ""))
-            st.image(annotated_img, caption="Annotated Detection Result", use_container_width=True)
-            st.download_button(
-                label="Download Annotated JPEG",
-                data=raw_jpeg,
-                file_name="ppe_inspection_result.jpg",
-                mime="image/jpeg",
-                use_container_width=False,
-            )
-        except ValueError as exc:
-            st.error(str(exc))
+        st.image(
+            payload["annotated_image_rgb"],
+            caption="Annotated Detection Result",
+            use_container_width=True,
+        )
+        st.download_button(
+            label="Download Annotated JPEG",
+            data=payload["annotated_jpeg_bytes"],
+            file_name="ppe_inspection_result.jpg",
+            mime="image/jpeg",
+            use_container_width=False,
+        )
 
     with stats_col:
         class_counts = Counter(str(det.get("class_name", "unknown")) for det in detections)
@@ -658,7 +709,7 @@ def render_detection_results(payload: dict[str, Any]) -> None:
             <div class="panel-card">
                 <div class="section-label">Detection Statistics</div>
                 <div style="display: flex; justify-content: space-between; margin-bottom: 0.6rem; font-size: 0.875rem;">
-                    <span>API Status</span>
+                    <span>Inference Status</span>
                     <strong>{"Success" if success_flag else "Failed"}</strong>
                 </div>
                 <div style="display: flex; justify-content: space-between; margin-bottom: 0.85rem; font-size: 0.875rem;">
@@ -721,10 +772,10 @@ def render_guidelines_page() -> None:
 def render_footer() -> None:
     """Render restrained footer with model and inference metadata."""
     st.markdown(
-        """
+        f"""
         <div class="dashboard-footer">
-            <span>Model: YOLO11s (<code>models/best.pt</code>)</span>
-            <span>Classes: Person, helmet, no_helmet, vest, no_vest | Inference: 640px, conf 0.35</span>
+            <span>Model: YOLO11s (<code>models/best.pt</code>) | Device: CPU</span>
+            <span>Classes: Person, helmet, no_helmet, vest, no_vest | Inference: {DEFAULT_IMG_SIZE}px, conf {DEFAULT_CONFIDENCE:.2f}</span>
         </div>
         """,
         unsafe_allow_html=True,
@@ -744,14 +795,20 @@ def main() -> None:
     )
     inject_custom_css()
 
-    page, api_url = render_sidebar()
-    is_online, status_detail = check_backend_health(api_url)
-    render_header(is_online, status_detail)
+    page = render_sidebar()
+    is_ready, status_detail = check_model_readiness()
+    render_header(is_ready, status_detail)
 
     if page == "Compliance Guidelines":
         render_guidelines_page()
         render_footer()
         return
+
+    if not is_ready:
+        st.error(
+            "The trained YOLO model (`models/best.pt`) could not be loaded. "
+            "Verify that `models/best.pt` is present in the repository root."
+        )
 
     st.markdown('<div class="section-label">Image Inspection</div>', unsafe_allow_html=True)
     uploaded_file = st.file_uploader(
@@ -782,7 +839,12 @@ def main() -> None:
                 """,
                 unsafe_allow_html=True,
             )
-            analyze_clicked = st.button("Analyze Image", type="primary", use_container_width=True)
+            analyze_clicked = st.button(
+                "Analyze Image",
+                type="primary",
+                use_container_width=True,
+                disabled=not is_ready,
+            )
 
         with preview_col:
             try:
@@ -792,21 +854,19 @@ def main() -> None:
                 st.warning("Preview unavailable: the uploaded file does not appear to be a valid image.")
 
         if analyze_clicked:
-            with st.spinner("Running detection and compliance assessment..."):
+            with st.spinner("Running CPU detection and compliance assessment..."):
                 try:
-                    result_payload = send_image_for_detection(
-                        detect_url=api_url,
-                        file_name=uploaded_file.name,
-                        file_bytes=file_bytes,
-                        content_type=uploaded_file.type or "application/octet-stream",
-                    )
+                    image_bgr = decode_uploaded_bytes(file_bytes)
+                    result_payload = run_safety_analysis(image_bgr)
                     st.session_state["last_result"] = result_payload
                 except ValueError as exc:
                     st.error(f"Validation error: {exc}")
-                except ConnectionError as exc:
-                    st.error(f"Connection error: {exc}")
+                except FileNotFoundError as exc:
+                    st.error(f"Model error: {exc}")
                 except RuntimeError as exc:
                     st.error(str(exc))
+                except Exception as exc:
+                    st.error(f"Unexpected error during analysis: {exc}")
 
         if "last_result" in st.session_state:
             st.markdown("---")
